@@ -668,7 +668,7 @@ priv fn app_gif_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32,
 
 priv const GIF_CLI_USAGE: str = "usage: switchblade gif <x.com post | video URL | file> [start-end] [caption…]
   Converts to a looping GIF under the size target, saves it in the GIF library and prints its path.
-  --max-kb N    size target in KB (default from gif.tsv, else 2048)
+  --max-kb N    size target in KB, at least 64 (default from gif.tsv, else 2048)
 "
 
 priv fn gif_cli_run_step(step: GifStep) -> (u32, str) needs { std.sys.Process } {
@@ -714,7 +714,16 @@ priv fn cli_try_gif_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { 
     let max_kb: u64 = 0
     let i: u64 = 1
     while i < args.len() {
-        if args[i] == "--max-kb" && i + 1 < args.len() { max_kb = parse_u64(args[i + 1]) ?? 0; i = i + 2; continue }
+        if args[i] == "--max-kb" {
+            let kb: Option<u64> = if i + 1 < args.len() { parse_u64(args[i + 1]) } else { .None }
+            if kb is .Some(value) && value >= 64 {
+                max_kb = value
+                i = i + 2
+                continue
+            }
+            let _ = std.os.eprint("switchblade gif: --max-kb needs a whole number of 64 or more\n") ?? ()
+            return .Some(2)
+        }
         if args[i] == "--help" || args[i] == "-h" { let _ = std.os.print(GIF_CLI_USAGE) ?? (); return .Some(0) }
         words.push(args[i].clone())
         i = i + 1

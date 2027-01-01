@@ -398,6 +398,21 @@ test "GIF CLI accepts existing relative video paths and keeps bare panel queries
     }
 }
 
+test "switchblade gif rejects invalid or below-minimum --max-kb values (#1761)" {
+    provide { std.sys.Host, std.os.Libc, Store.None } {
+        let pid = std.sys.Process.pid()
+        let tmp = "${std.sys.temp_dir()}/sb-gif-cli-kb-$pid"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        let missing = "./.sb-gif-kb-missing-$pid.mp4"
+        assert cli_try_gif_subcommand(["gif", missing.clone(), "--max-kb", "50"], home) == Option<u8>.Some(2)
+        assert cli_try_gif_subcommand(["gif", missing.clone(), "--max-kb", "fifty"], home) == Option<u8>.Some(2)
+        assert cli_try_gif_subcommand(["gif", missing.clone(), "--max-kb"], home) == Option<u8>.Some(2)
+        assert cli_try_gif_subcommand(["gif", missing.clone(), "--max-kb", "64"], home) == Option<u8>.Some(1)
+        assert GIF_CLI_USAGE.contains("64")
+    }
+}
+
 test "GIF caption files keep literal percent signs and finished encodes report the saved width" {
     provide { std.sys.Host, AppTest } {
         let tmp = "${std.sys.temp_dir()}/sb-gif-width-${std.sys.Process.pid()}"
