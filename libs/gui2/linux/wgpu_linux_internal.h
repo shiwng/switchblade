@@ -100,6 +100,7 @@ struct Gui2LinuxGpu {
     bool                 panel_backing;
     bool                 light_bg;
     bool                 surface_configured;
+    Gui2LinuxSurfaceDesc xcb_surface;
 
     Gui2LinuxText       *text;
     Gui2LinuxIcon       *icon;

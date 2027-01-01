@@ -97,6 +97,20 @@ static void surface_pick_caps(
     if (out_alpha) *out_alpha = amode;
 }
 
+static void save_xcb_surface(Gui2LinuxGpu *g, const Gui2LinuxSurfaceDesc *sd) {
+    if (sd && sd->kind == GUI2_LINUX_SURFACE_XCB) g->xcb_surface = *sd;
+    else memset(&g->xcb_surface, 0, sizeof(g->xcb_surface));
+}
+
+static void drop_surface(Gui2LinuxGpu *g) {
+    if (g->surface) {
+        if (g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
+        wgpuSurfaceRelease(g->surface);
+        g->surface = NULL;
+    }
+    g->surface_configured = false;
+}
+
 static void surface_configure(Gui2LinuxGpu *g, uint32_t pw, uint32_t ph) {
     if (g->headless || !g->surface) return;
     WGPUCompositeAlphaMode amode = WGPUCompositeAlphaMode_Auto;
@@ -186,6 +200,11 @@ bool sb_wgpu_configure_targets(Gui2LinuxGpu *g) {
     uint32_t pw = 0, ph = 0;
     sb_wgpu_target_dims(g, &pw, &ph);
 
+    if (!g->headless && !g->surface && g->xcb_surface.kind == GUI2_LINUX_SURFACE_XCB) {
+        g->surface = create_surface(g->instance, &g->xcb_surface);
+        if (!g->surface) return false;
+        g->surface_configured = false;
+    }
     if (!g->headless && g->surface && (!g->surface_configured || g->px_w != pw || g->px_h != ph)) {
         surface_configure(g, pw, ph);
     }
@@ -381,9 +400,15 @@ void gui2_linux_gpu_release_hidden(Gui2LinuxGpu *g) {
     // Uploads queued since the last frame pin their textures until a submit flushes them.
     if (g->queue) wgpuQueueSubmit(g->queue, 0, NULL);
     if (g->device) wgpuDevicePoll(g->device, true, NULL);
-    if (!g->headless && g->surface && g->surface_configured) {
-        wgpuSurfaceUnconfigure(g->surface);
-        g->surface_configured = false;
+    if (!g->headless && g->surface) {
+        if (g->xcb_surface.kind == GUI2_LINUX_SURFACE_XCB) {
+            // wgpuSurfaceUnconfigure alone keeps the Vulkan swapchain alive in wgpu-native v29;
+            // release the XCB surface while hidden and recreate it on the next configure.
+            drop_surface(g);
+        } else if (g->surface_configured) {
+            wgpuSurfaceUnconfigure(g->surface);
+            g->surface_configured = false;
+        }
     }
     release_target_resources(g, true);
     release_draw_buffers(g);
@@ -402,6 +427,7 @@ Gui2LinuxGpu *gui2_linux_gpu_create(const Gui2LinuxSurfaceDesc *surf, uint32_t w
     g->headless = (!surf || surf->kind == GUI2_LINUX_SURFACE_HEADLESS);
     g->panel_backing = !g->headless;
     g->buffer_scale = (!g->headless && surf && surf->buffer_scale > 1u) ? surf->buffer_scale : 1u;
+    save_xcb_surface(g, surf);
     g->light_bg = light_bg;
     g->target_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
@@ -493,12 +519,8 @@ Gui2LinuxGpu *gui2_linux_gpu_create(const Gui2LinuxSurfaceDesc *surf, uint32_t w
 
 bool gui2_linux_gpu_rebind_surface(Gui2LinuxGpu *g, const Gui2LinuxSurfaceDesc *sd, uint32_t width_pt, uint32_t height_pt, float scale) {
     if (!g || g->headless) return false;
-    if (g->surface) {
-        if (g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
-        wgpuSurfaceRelease(g->surface);
-        g->surface = NULL;
-    }
-    g->surface_configured = false;
+    drop_surface(g);
+    save_xcb_surface(g, NULL);
     if (width_pt > 0) g->width_pt = width_pt;
     if (height_pt > 0) g->height_pt = height_pt;
     g->scale = valid_scale(scale, g->scale);
@@ -509,6 +531,7 @@ bool gui2_linux_gpu_rebind_surface(Gui2LinuxGpu *g, const Gui2LinuxSurfaceDesc *
     g->buffer_scale = sd->buffer_scale > 1u ? sd->buffer_scale : 1u;
     g->surface = create_surface(g->instance, sd);
     if (!g->surface) return false;
+    save_xcb_surface(g, sd);
     return sb_wgpu_configure_targets(g);
 }
 

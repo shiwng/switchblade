@@ -32,9 +32,13 @@ enum { DENY_NONE, DENY_VULKAN, DENY_SURFACES, DENY_ALL };
 static struct {
     int deny;
     bool fake_surfaces;
+    bool fail_surface_create;
     int instances, surfaces, live_surfaces;
     WGPUInstanceBackend backends[4];
     WGPUInstance last_instance;
+    WGPUSType last_surface_stype;
+    void *last_xcb_conn;
+    uint32_t last_xcb_win;
     int textures, destroyed, bind_groups;
 } spy;
 
@@ -67,6 +71,13 @@ WGPUSurface __wrap_wgpuInstanceCreateSurface(WGPUInstance i, const WGPUSurfaceDe
     CHECK(i == spy.last_instance);
     CHECK(spy.live_surfaces == 0); // the previous instance's surface is gone first
     spy.surfaces++;
+    spy.last_surface_stype = (d && d->nextInChain) ? d->nextInChain->sType : 0;
+    if (spy.last_surface_stype == WGPUSType_SurfaceSourceXCBWindow) {
+        const WGPUSurfaceSourceXCBWindow *x = (const WGPUSurfaceSourceXCBWindow *)d->nextInChain;
+        spy.last_xcb_conn = x->connection;
+        spy.last_xcb_win = x->window;
+    }
+    if (spy.fail_surface_create) return NULL;
     spy.live_surfaces++;
     return (WGPUSurface)&spy.surfaces;
 }
@@ -328,6 +339,69 @@ static void test_hidden(Gui2LinuxGpu *g, uint8_t *out) {
     free(again);
 }
 
+// Uses the existing surface create/release --wrap hooks (unconfigure/configure are unwrapped, so
+// keep fake surfaces unconfigured and fail recreation before surface_configure runs).
+static void test_xcb_surface_hide(Gui2LinuxGpu *g) {
+    int fake_conn = 0;
+    Gui2LinuxSurfaceDesc xcb = {
+        .kind = GUI2_LINUX_SURFACE_XCB, .display_or_conn = &fake_conn, .xcb_window = 0x1234u,
+    };
+    Gui2LinuxSurfaceDesc wl = {
+        .kind = GUI2_LINUX_SURFACE_WAYLAND, .display_or_conn = &fake_conn, .wl_surface = &fake_conn,
+    };
+
+    CHECK(g->xcb_surface.kind == GUI2_LINUX_SURFACE_HEADLESS);
+    gui2_linux_gpu_release_hidden(g);
+    reset_spy(DENY_NONE, true);
+    spy.last_instance = g->instance;
+    g->headless = false;
+
+    // Without a saved XCB descriptor, release_hidden leaves g->surface intact.
+    g->surface = (WGPUSurface)&spy.surfaces;
+    g->surface_configured = false;
+    spy.live_surfaces = 1;
+    gui2_linux_gpu_release_hidden(g);
+    CHECK(g->surface != NULL && spy.live_surfaces == 1);
+
+    // With a saved XCB descriptor, release_hidden drops g->surface (idempotently) and keeps the desc.
+    g->xcb_surface = xcb;
+    gui2_linux_gpu_release_hidden(g);
+    CHECK(g->surface == NULL && !g->surface_configured && spy.live_surfaces == 0);
+    gui2_linux_gpu_release_hidden(g);
+    CHECK(g->surface == NULL && spy.live_surfaces == 0);
+    CHECK(g->xcb_surface.kind == GUI2_LINUX_SURFACE_XCB && g->xcb_surface.xcb_window == 0x1234u);
+
+    // Resizing while hidden (no target_tex) does not recreate the surface.
+    gui2_linux_gpu_resize(g, DIM, DIM, 1.0f);
+    CHECK(g->surface == NULL && spy.surfaces == 0);
+
+    // Configuring targets attempts to recreate the XCB surface with the saved descriptor.
+    spy.fail_surface_create = true;
+    CHECK(!sb_wgpu_configure_targets(g));
+    CHECK(spy.surfaces == 1 && spy.live_surfaces == 0 && g->surface == NULL);
+    CHECK(spy.last_surface_stype == WGPUSType_SurfaceSourceXCBWindow);
+    CHECK(spy.last_xcb_conn == &fake_conn && spy.last_xcb_win == 0x1234u);
+
+    // Rebinding to NULL releases the surface and clears the saved XCB descriptor.
+    g->surface = (WGPUSurface)&spy.surfaces;
+    g->surface_configured = false;
+    spy.live_surfaces = 1;
+    CHECK(gui2_linux_gpu_rebind_surface(g, NULL, DIM, DIM, 1.0f));
+    CHECK(g->surface == NULL && spy.live_surfaces == 0);
+    CHECK(g->xcb_surface.kind == GUI2_LINUX_SURFACE_HEADLESS);
+    CHECK(sb_wgpu_configure_targets(g));
+    CHECK(spy.surfaces == 1 && g->surface == NULL);
+
+    // A failed rebind to another surface clears any previously saved XCB descriptor.
+    g->xcb_surface = xcb;
+    CHECK(!gui2_linux_gpu_rebind_surface(g, &wl, DIM, DIM, 1.0f));
+    CHECK(g->xcb_surface.kind == GUI2_LINUX_SURFACE_HEADLESS && g->surface == NULL);
+
+    g->headless = true;
+    gui2_linux_gpu_release_hidden(g);
+    reset_spy(DENY_NONE, false);
+}
+
 int main(void) {
     Gui2LinuxGpu *g = gui2_linux_gpu_create(NULL, DIM, DIM, 1.0f, false);
     CHECK(g != NULL);
@@ -337,6 +411,7 @@ int main(void) {
     test_hidden(g, out);
     gui2_linux_gpu_release_hidden(g);
     test_images(g, out);
+    test_xcb_surface_hide(g);
     free(out);
     gui2_linux_gpu_destroy(g);
     printf("wgpu_mem_linux_test: ok\n");
